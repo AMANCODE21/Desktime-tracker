@@ -23,7 +23,12 @@ echo "✅ Dashboard updated."
 HASH="$(cat "$DIR/app/DeskTime.swift" "$DIR/app/Info.plist" "$DIR/app/make_icon.swift" | shasum -a 256 | cut -d' ' -f1)"
 if [ -d "$APP" ] && [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$HASH" ]; then
   echo "   App code unchanged — no rebuild needed."
-  pgrep -x DeskTime >/dev/null || open "$APP"
+  # khuli dashboard window naya UI tabhi leti hai jab app restart ho
+  if pgrep -x DeskTime >/dev/null; then
+    osascript -e 'tell application "DeskTime" to quit' >/dev/null 2>&1 || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -x DeskTime >/dev/null || break; sleep 0.5; done
+  fi
+  open "$APP"
   exit 0
 fi
 

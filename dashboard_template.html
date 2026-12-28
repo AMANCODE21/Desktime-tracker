@@ -580,6 +580,23 @@ function splitDays(st, en){
   }
   return out;
 }
+// Raat bhar laptop band = break nahi. Jo away aadhi raat paar karta hai uska din wala hissa
+// us din ki pehli activity se shuru / aakhri activity pe khatam hota hai (fix 12 AM se nahi).
+function dayBreaks(E, keys){
+  const B = {}, min = ((RULES.settings || {}).away_minutes || 5) * 60, out = [];
+  for (const day of keys) for (const [s, e] of (cache[day] || [])){
+    const b = B[day] || (B[day] = {f:s, l:e});
+    b.f = Math.min(b.f, s); b.l = Math.max(b.l, e);
+  }
+  for (const [id, st, en, label] of E.away) if (!isOffline(label))
+    for (let {day, s, e} of splitDays(st, en)){
+      if (!keys.includes(day)) continue;
+      if (s === 0) s = Math.max(s, B[day] ? B[day].f : 86400);
+      if (e === 86400) e = Math.min(e, B[day] ? B[day].l : 0);
+      if (e - s >= min) out.push({id, day, s, e, d:e-s, label:label || 'Break'});
+    }
+  return out;
+}
 function offlineRows(E, keys){
   const q = state.q.trim().toLowerCase(), out = [];
   for (const [, st, en, label] of E.away){
@@ -677,9 +694,7 @@ async function render(){
   const A = aggregate(rows);
   current = {rows, keys};
   // breaks (away jo kaam me nahi gina) — ribbon / log me dikhane ke liye
-  const breaks = [];
-  for (const [id, st, en, label] of E.away) if (!isOffline(label))
-    for (const p of splitDays(st, en)) if (keys.includes(p.day)) breaks.push({id, day:p.day, s:p.s, e:p.e, d:p.e-p.s, label:label || 'Break'});
+  const breaks = dayBreaks(E, keys);
   live = bridge && keys.includes(todayKey()) ? JSON.parse(await bridge.postMessage({type:'status'})) : null;
   charts.forEach(c => c.dispose()); charts = [];
   $('#foot').textContent = bridge ? 'Updates every minute' : 'Generated ' + DATA.generated + '. Run report.py again for fresh data.';
@@ -740,11 +755,14 @@ function dayHero(rows, A, breaks){
       if (x.s - end >= 60) gaps.push({s:end, e:x.s, d:x.s - end});
       end = Math.max(end, x.e);
     } }
-  const h0 = Math.floor(D.first/3600), h1 = Math.min(24, Math.ceil(lastEnd/3600));
-  const off = h0*3600, span = Math.max(1, h1-h0)*3600;
+  // ribbon laptop on hone (pehli activity) se shuru, aakhri activity pe khatam — aage peeche khali jagah nahi
+  const off = D.first, span = Math.max(60, lastEnd - D.first);
   const pos = r => `left:${(r.s-off)/span*100}%;width:${r.d/span*100}%`;
-  const step = h1-h0 > 12 ? 2 : 1;
-  let ticks = ''; for (let h = h0; h <= h1; h += step) ticks += `<span style="left:${(h*3600-off)/span*100}%">${hourLbl(h%24)}</span>`;
+  const step = span > 12*3600 ? 2 : 1, at = s => (s-off)/span*100;
+  let ticks = `<span style="left:0">${clock(D.first)}</span>`;
+  for (let h = Math.ceil(D.first/3600); h*3600 <= lastEnd; h += step)
+    if (at(h*3600) > 12 && at(h*3600) < 88) ticks += `<span style="left:${at(h*3600)}%">${hourLbl(h%24)}</span>`;
+  ticks += `<span style="left:100%">${clock(lastEnd)}</span>`;
   const used = new Set(rows.map(r => r.cat));
   return `<section class="hero" aria-label="Day summary">
     <div class="hero-top">
@@ -888,8 +906,10 @@ function logPanel(rows, breaks = []){
 // ---------- away + projects ----------
 function awayPanel(E){
   const canAdd = bridge && state.view === 'day';
-  if (!E.away.length && !canAdd) return '';
-  const list = [...E.away].reverse();
+  // raat bhar wala away (aadhi raat paar) list me nahi — wo break nahi, laptop band tha
+  const crosses = (st, en) => new Date(st*1000).toDateString() !== new Date(en*1000).toDateString();
+  const list = E.away.filter(([, st, en, label]) => isOffline(label) || !crosses(st, en)).reverse();
+  if (!list.length && !canAdd) return '';
   return `<section class="panel"><h2>Breaks &amp; away <span class="hint">${bridge ? 'click one to change its name or time' : 'Meeting, Call and Offline work count as productive'}</span></h2>
     ${list.map(([id, st, en, label]) => `<div class="away-row"${bridge ? ` data-away="${id}" role="button" tabindex="0" aria-label="Edit break ${clock(sod(st))} to ${clock(sod(en))}"` : ''}>
       <span class="when">${clock(sod(st))} – ${clock(sod(en))}${state.view !== 'day' ? ` <span class="faint">${new Date(st*1000).toLocaleDateString('en-IN',{day:'numeric', month:'short'})}</span>` : ''}</span>
@@ -958,17 +978,37 @@ const cleanKw = x => String(x).trim().toLowerCase().replace(/^https?:\/\//, '').
 function projectOf(r){
   if (r.offline) return 'Meetings & offline work';
   const auto = autoProject(r), hay = (auto + ' ' + r.domain + (r.priv ? '' : ' ' + r.title + ' ' + r.url)).toLowerCase();
-  for (const p of RULES.projects || []) if ((p.match || []).some(k => (k = cleanKw(k)) && hay.includes(k))) return p.name;
+  for (const p of RULES.projects || []) if ((p.match || []).some(k => (k = cleanKw(k)) && kwHit(hay, k))) return p.name;
   return auto;
+}
+// Akshar / ank se shuru hone wala shabd kisi doosre shabd ke beech se na mile: "script" → "description" me nahi,
+// "level 1" → "Level 13c" me haan. ".md — folder" jaise shabd pehle ki tarah kahin bhi mil jaate hain.
+const kwRe = new Map();
+function kwHit(hay, k){
+  if (!/^[a-z0-9]/.test(k)) return hay.includes(k);
+  let re = kwRe.get(k);
+  if (!re) kwRe.set(k, re = new RegExp('(^|[^a-z0-9])' + k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  return re.test(hay);
 }
 // Activity se project ka naam: VS Code ka folder, GitHub repo, Google Doc / Notion page, warna site / app
 function autoProject(r){
   if (r.priv) return (r.domain || r.app) + ' (private)';
-  if (IDE.test(r.app) && r.title.includes(' — ')) return r.title.split(' — ').pop().replace(/\s*\[[^\]]*\]$/, '').trim();
+  // "file — folder" → folder; koi file khuli na ho to title hi folder ka naam hota hai
+  if (IDE.test(r.app) && r.title) return r.title.split(' — ').pop().replace(/\s*\[[^\]]*\]$/, '').trim() || r.app;
   if (r.domain === 'github.com'){ const m = r.url.match(/github\.com\/([^/?#]+\/[^/?#]+)/); if (m) return m[1]; }
   if (/^(docs|sheets|slides)\.google\.com$/.test(r.domain) && r.title) return r.title.replace(/ - Google (Docs|Sheets|Slides)$/, '');
   if (/notion\.so$/.test(r.domain) && r.title) return r.title.replace(/ \| Notion$/, '');
+  if (/^(localhost|127\.0\.0\.1)$/.test(r.domain) && r.title) return r.title;   // localhost: page ka naam, port nahi
   return r.domain || r.app;
+}
+// Project ke andar ka hissa: VS Code me folder ke andar ka pehla sub-folder ("Social Media / Instagram"),
+// warna jagah ka naam (site, page, doc). Sub-folder tabhi dikhta hai jab VS Code title me file ka path ho
+// (window.title = "${activeEditorMedium}${separator}${rootName}").
+function partOf(r){
+  const where = autoProject(r);
+  if (!IDE.test(r.app) || !r.title.includes(' — ')) return where;
+  const path = r.title.split(' — ')[0].replace(/^● /, '');
+  return path.includes('/') ? where + ' / ' + path.split('/')[0] : where;
 }
 
 async function renderWork(){
@@ -982,42 +1022,68 @@ async function renderWork(){
   const rows = rowsFor(keys).sort((x,y) => x.s - y.s);
   const defs = RULES.projects || [];
   // har project ka apna time: jis activity me uska link / VS Code folder mile, wo time us project ka
-  const P = Object.fromEntries(defs.map(x => [x.name, {d:0, ranges:[], titles:{}}]));
+  const P = Object.fromEntries(defs.map(x => [x.name, {d:0, ranges:[], titles:{}, parts:{}}]));
   let other = 0;
   for (const r of rows){
-    const g = P[projectOf(r)];
+    const name = projectOf(r);
+    let g = P[name];
+    // VS Code ka har folder apne aap project — haath se banaya na ho tab bhi uska time yahin dikhe
+    if (!g && IDE.test(r.app) && !r.priv && r.title) g = P[name] = {d:0, ranges:[], titles:{}, parts:{}, auto:true};
     if (!g){ other += r.d; continue; }
     g.d += r.d;
     if (r.title && !r.priv) add(g.titles, r.title, r.d);
+    add(g.parts, partOf(r), r.d);
     const L = g.ranges[g.ranges.length-1];   // 3 min tak ka gap ek hi baar maana
     if (L && r.s - L[1] < 180) L[1] = Math.max(L[1], r.e); else g.ranges.push([r.s, r.e]);
   }
-  // VS Code me aaj khule folders — project banate waqt ek click me jud jaayein
-  const ideNames = [...new Set(rows.filter(r => IDE.test(r.app) && !r.priv && r.title.includes(' — ')).map(autoProject))].slice(0, 12);
-  const editForm = (orig, name, match) => `<form class="pedit" data-peditform data-orig="${esc(orig)}">
+  // Project banate / badalte waqt: pichhle 7 din me jahan kaam hua par kisi project me nahi hai —
+  // folder, page, doc, site — ek click me jud jaaye
+  let pool = [];
+  if (state.projEdit){
+    const wk = keysIn(addDays(d, -6), d);
+    await load(wk);
+    const own = new Set(defs.map(x => x.name)), skip = /^(new tab|browser settings|local file|DeskTime( dashboard)?)$/i, T = {};
+    for (const r of rowsFor(wk)){
+      if (r.priv || (IDE.test(r.app) && !r.title) || own.has(projectOf(r))) continue;
+      const n = autoProject(r);
+      if (!skip.test(n)) add(T, n, r.d);
+    }
+    pool = sorted(T).filter(([, v]) => v >= 120).slice(0, 30);
+  }
+  const editForm = (orig, name, match) => {
+    const have = new Set(match.map(cleanKw)), pick = pool.filter(([n]) => !have.has(cleanKw(n)));
+    return `<form class="pedit" data-peditform data-orig="${esc(orig)}">
       <input name="name" placeholder="Project name, e.g. Website" maxlength="60" required value="${esc(name)}" aria-label="Project name">
       <textarea name="match" rows="3" placeholder="Paste links or VS Code folder names, one per line&#10;e.g. github.com/you/website&#10;website-repo" aria-label="Links or folder names">${esc(match.join('\n'))}</textarea>
-      ${ideNames.length ? `<div class="kwpick"><span class="faint">Open in VS Code today:</span>${ideNames.map(n => `<button type="button" data-addkw="${esc(n)}">+ ${esc(n)}</button>`).join('')}</div>` : ''}
+      ${pick.length ? `<div class="kwpick"><span class="faint">Not in any project yet (last 7 days) · click to add:</span>${pick.map(([n, v]) =>
+        `<button type="button" data-addkw="${esc(n)}" title="${esc(n)}">+ ${esc(n)} <span class="faint">${fmt(v)}</span></button>`).join('')}</div>` : ''}
       <div class="btns"><button class="btn">Save</button><button type="button" class="btn ghost" data-pcancel>Cancel</button>
         ${orig ? `<button type="button" class="btn ghost danger" data-pdel="${esc(orig)}">Delete project</button>` : ''}</div></form>`;
-  const list = defs.map(x => [x.name, P[x.name], x]).sort((p, q) => q[1].d - p[1].d);
+  };
+  const autos = Object.entries(P).filter(([, g]) => g.auto && g.d >= 60).map(([n, g]) => [n, g, null]);
+  const list = [...defs.map(x => [x.name, P[x.name], x]), ...autos].sort((p, q) => q[1].d - p[1].d);
   const max = Math.max(1, ...list.map(([, g]) => g.d));
   const html = list.map(([n, g, x]) => {
-    if (state.projEdit === n) return editForm(n, n, x.match || []);
+    if (x && state.projEdit === n) return editForm(n, n, x.match || []);
+    if (!x && state.projEdit === '__auto:' + n) return editForm('', n, [n]);
     const id = 'work:' + n, open = state.open[id];
+    const kws = x ? (x.match || []).map(k => `<span title="${esc(k)}">${esc(k)}</span>`).join('') + (bridge ? `<button class="kwedit" data-pedit="${esc(n)}">Edit</button>` : '')
+                  : `<span>VS Code folder · auto</span>` + (bridge ? `<button class="kwedit" data-pedit="${esc('__auto:' + n)}">Save as project</button>` : '');
     return `<div class="proj" data-open="${esc(id)}" role="button" tabindex="0" aria-expanded="${!!open}">
-      <div class="top-row"><i class="dot" style="background:var(--accent)"></i><span class="nm" title="${esc(n)}">${esc(n)}</span><span class="tm">${g.d ? fmt(g.d) : '—'}</span></div>
+      <div class="top-row"><i class="dot" style="background:${x ? 'var(--accent)' : 'var(--muted)'}"></i><span class="nm" title="${esc(n)}">${esc(n)}</span><span class="tm">${g.d ? fmt(g.d) : '—'}</span></div>
       <div class="pbar"><i style="width:${g.d / max * 100}%"></i></div>
-      <div class="kws">${(x.match || []).map(k => `<span title="${esc(k)}">${esc(k)}</span>`).join('')}${bridge ? `<button class="kwedit" data-pedit="${esc(n)}">Edit</button>` : ''}</div>
+      <div class="kws">${kws}</div>
+      ${open && Object.keys(g.parts).length > 1 || open && sorted(g.parts).some(([p]) => p.includes(' / ')) ? `<div class="detail parts" style="margin-left:20px">${sorted(g.parts).slice(0, 15).map(([p, v]) =>
+        `<div class="d"><span class="ttl" title="${esc(p)}"><b>${esc(p)}</b></span><span class="t">${fmt(v)}</span></div>`).join('')}</div>` : ''}
       ${open && g.ranges.length ? `<div class="ranges">${g.ranges.filter(([s, e]) => e - s >= 60).slice(0, 20).map(([s, e]) => `<span>${clock(s)} – ${clock(e)}</span>`).join('')}</div>` : ''}
       ${open && Object.keys(g.titles).length ? `<div class="detail" style="margin-left:20px">${sorted(g.titles).slice(0, 15).map(([t, v]) =>
         `<div class="d"><span class="ttl" title="${esc(t)}">${esc(t)}</span><span class="t">${fmt(v)}</span></div>`).join('')}</div>` : ''}
     </div>`;
   }).join('');
   $('#main').innerHTML = `<section class="panel"><h2>Projects <span class="hint">click one to see when and on which files</span></h2>
-    ${html || '<div class="muted" style="padding:6px 8px">No projects yet. Add one: give it a name, then paste its links or VS Code folder name. Time on them is counted here automatically.</div>'}
+    ${html || '<div class="muted" style="padding:6px 8px">No projects yet. Every VS Code folder you work in shows up here on its own. To group several folders or links, add a project and paste them in.</div>'}
     ${bridge ? state.projEdit === '__new' ? editForm('', '', []) : '<button class="gplus big" data-pnew>+ New project</button>' : ''}
-    ${defs.length && other ? `<div class="faint" style="font-size:12.5px;margin-top:12px">${fmt(other)} today was outside these projects.</div>` : ''}</section>`;
+    ${list.length && other ?`<div class="faint" style="font-size:12.5px;margin-top:12px">${fmt(other)} today was outside these projects.</div>` : ''}</section>`;
 }
 
 // ---------- agenda: meetings (Mac Calendar), reminders, tasks ----------
@@ -1398,6 +1464,7 @@ document.addEventListener('click', async ev => {
   if (kw){ const ta = kw.closest('form').elements.match, have = kwList(ta.value), k = kw.dataset.addkw.toLowerCase();
     if (!have.includes(k)) ta.value = (ta.value.trim() ? ta.value.trim() + '\n' : '') + kw.dataset.addkw;
     const nm = kw.closest('form').elements.name; if (!nm.value.trim()) nm.value = kw.dataset.addkw;
+    kw.remove();   // jud gaya — list se hata do
     return; }
   const del = t.closest('[data-pdel]');
   if (del && bridge) return saveProjects((RULES.projects || []).filter(p => p.name !== del.dataset.pdel));
